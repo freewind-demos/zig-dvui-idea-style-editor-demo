@@ -9,11 +9,14 @@ pub const model = @import("model.zig");
 pub const samples = @import("samples.zig");
 /// 导出快捷键规格表与匹配引擎
 pub const keymap = @import("keymap.zig");
+/// 导出仓库级快捷键持久化模块
+pub const keymap_store = @import("keymap_store.zig");
 /// 导出纯函数文本编辑与多光标演算引擎
 pub const document_ops = @import("document_ops.zig");
 
 // 引用子模块内的单元测试，确保 `zig build test` 全部执行
 comptime {
     _ = keymap;
+    _ = keymap_store;
     _ = document_ops;
 }

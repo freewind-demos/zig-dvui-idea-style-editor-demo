@@ -26,6 +26,7 @@
 - 本仓库在 `build.zig.zon` 中声明的 `dvui` 为 `0.5.0-dev`，需要 **Zig 0.16.0** 才能编译（若系统默认 `zig` 为旧版本 `0.13.0`，请显式使用 `0.16.0` 可执行文件运行 `build` / `test`）。
 - 界面中文与 `⌘ ⌥ ⇧ ⌃ ↩ ⎋` 键帽符号默认优先加载 macOS 系统内置的 `/System/Library/Fonts/Supplemental/Arial Unicode.ttf`，代码区 ASCII 部分使用 DVUI 内置的 `Vera Sans Mono` 等宽字体、中文字符按片段自动回退到中文体并用完全相同的分段测量函数计算坐标。
 - 切换到 **JSON** 或 **纯文本 (Plain Text)** 模式时，不支持的能力（如注释 `⌘/`、大纲 `⌘F12` / `⌃↑` / `⌃↓`、格式化 `⌥⌘L`）会自动从右侧栏隐藏并停止按键拦截，避免无效操作。
+- 自定义快捷键配置、清空状态与“跳转时同时选中”修饰键会直接持久化到当前仓库根目录下的 `keymap.json`（不写入 `~/.config`），启动时会自动从可执行文件所在路径向上定位 `build.zig` 并读取该配置。
 
 ## 教程
 
@@ -50,6 +51,7 @@
 
 - [src/model.zig](src/model.zig)：定义 `SelectionRange`、`CommandId`（33 条命令枚举）、`LanguageCapabilities`、`OutlineItem` 与 `HighlightSpan` 等核心数据结构。
 - [src/keymap.zig](src/keymap.zig)：33 条快捷键的单一事实来源（SSOT），`matchCommand` 采用“先精确匹配、再剥离跳转选中控制符”的两段式策略，确保 `⇧⌘[` 优先命中内收左括号，而 `⇧⌘]` 触发匹配括号并拉出选区。
+- [src/keymap_store.zig](src/keymap_store.zig)：负责定位当前仓库根目录下的 `keymap.json`（优先从可执行文件与工作目录向上寻找 `build.zig`，再回退 `@src().file` 与当前目录），实现自定义快捷键与 `selectionModifier` 的 JSON 读写持久化。
 - [src/document_ops.zig](src/document_ops.zig)：实现全部 UTF-8 感知文本演算与可逆列光标；`pickExpandedCandidate` 会主动过滤掉与多行 AST 节点或括号块交叉的半截行级候选，保证光标位于 `{` 后时直接扩选到 `{}` 内部而非半截标题行。
 - [src/language_ts.zig](src/language_ts.zig)：封装 `LanguageAnalyzer`，通过 `dvui.c.ts_parser_*` 与 `dvui.c.ts_query_*` 完成多语言真实解析、非代码区间收集（放行模板插值 `${...}`）、大纲树遍历与跳行/缩进格式化。
 - [src/editor_state.zig](src/editor_state.zig) 与 [src/editor_widget.zig](src/editor_widget.zig)：分别承担状态迁移与像素级分层渲染，在可视区域内按行切片绘制，结合 `dvui.wantTextInput` 支持系统级输入法（包括中文输入）与快捷键就地录制。

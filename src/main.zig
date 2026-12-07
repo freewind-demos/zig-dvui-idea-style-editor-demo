@@ -110,7 +110,7 @@ pub fn appInit(win: *dvui.Window) !void {
     g_last_dark_mode = prefer_dark;
     applyEditorTheme(win, prefer_dark);
 
-    g_state = try EditorState.init(win.gpa);
+    g_state = try EditorState.initPersistent(win.gpa, dvui.io);
     g_state.?.dark_mode = prefer_dark;
 }
 
@@ -507,14 +507,12 @@ fn renderKeymapSidebar(state: *EditorState) !void {
         _ = dvui.spacer(@src(), .{ .expand = .horizontal });
 
         if (dvui.button(@src(), "清空全部", .{}, .{ .gravity_y = 0.5, .margin = .{ .w = 4.0 } })) {
-            state.recording_command = null;
-            state.keymap_cfg = keymap.KeymapConfig.initEmpty();
+            state.clearAllKeymaps();
             state.editor_focused = true;
             state.editor_focus_tick +%= 1;
         }
         if (dvui.button(@src(), "恢复默认", .{}, .{ .gravity_y = 0.5 })) {
-            state.recording_command = null;
-            state.keymap_cfg = keymap.KeymapConfig.initDefault();
+            state.resetDefaultKeymaps();
             state.editor_focused = true;
             state.editor_focus_tick +%= 1;
         }
@@ -542,7 +540,7 @@ fn renderKeymapSidebar(state: *EditorState) !void {
         if (dvui.dropdown(@src(), &mod_labels, .{ .choice = &sel_idx }, .{}, .{
             .min_size_content = .{ .w = 108.0 },
         })) {
-            state.keymap_cfg.selection_modifier = SELECTION_MOD_OPTIONS[sel_idx];
+            state.setSelectionModifier(SELECTION_MOD_OPTIONS[sel_idx]);
             state.editor_focused = true;
             state.editor_focus_tick +%= 1;
         }
@@ -581,7 +579,7 @@ fn renderKeymapSidebar(state: *EditorState) !void {
         if (dvui.dropdown(@src(), &cancel_labels, .{ .choice = &cancel_idx }, .{}, .{
             .min_size_content = .{ .w = 108.0 },
         })) {
-            state.keymap_cfg.set(.collapse_to_single_cursor, keymap.CANCEL_KEY_PRESETS[cancel_idx].binding);
+            state.updateCommandBinding(.collapse_to_single_cursor, keymap.CANCEL_KEY_PRESETS[cancel_idx].binding);
             state.editor_focused = true;
             state.editor_focus_tick +%= 1;
         }
@@ -667,7 +665,7 @@ fn renderKeymapSidebar(state: *EditorState) !void {
                     .padding = .{ .x = 5.0, .y = 3.0 },
                 })) {
                     state.recording_command = null;
-                    state.keymap_cfg.set(spec.id, null);
+                    state.updateCommandBinding(spec.id, null);
                 }
             } else {
                 var kb_buf: [32]u8 = undefined;

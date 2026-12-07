@@ -7,6 +7,7 @@ const lang_ts = @import("language_ts.zig");
 
 const model = core.model;
 const keymap = core.keymap;
+const keymap_store = core.keymap_store;
 const doc_ops = core.document_ops;
 const samples = core.samples;
 
@@ -75,8 +76,10 @@ pub const EditorState = struct {
     // 浮层输入框聚焦请求标志（每递增一次通知 UI 聚焦并全选对应输入框）
     overlay_focus_tick: u64 = 0,
     editor_focus_tick: u64 = 1,
-    // 快捷键映射配置与当前正在录制的命令
+    // 快捷键映射配置、仓库级持久化句柄与当前正在录制的命令
     keymap_cfg: KeymapConfig,
+    io: ?std.Io = null,
+    keymap_path: ?[]u8 = null,
     recording_command: ?CommandId = null,
     // 派生渲染缓存：行边界、同词高亮与匹配括号框
     line_bounds: []TextRange = &.{},
@@ -88,8 +91,20 @@ pub const EditorState = struct {
     // 深浅色主题偏好（默认浅色，可随时切换）
     dark_mode: bool = false,
 
-    /// 初始化编辑器状态并解析默认 TypeScript 示例
+    /// 初始化纯内存编辑器状态（供无需文件持久化的单元测试使用）
     pub fn init(allocator: std.mem.Allocator) !EditorState {
+        return initWithKeymapPath(allocator, null, null);
+    }
+
+    /// 初始化带仓库根目录 keymap.json 自动加载与持久化的编辑器状态（供桌面 GUI 使用）
+    pub fn initPersistent(allocator: std.mem.Allocator, io: std.Io) !EditorState {
+        const resolved_path = try keymap_store.resolveRepoKeymapPath(allocator, io);
+        defer allocator.free(resolved_path);
+        return initWithKeymapPath(allocator, io, resolved_path);
+    }
+
+    /// 初始化编辑器状态：可选指定 Io 与 keymap.json 路径，加载已保存的快捷键配置
+    pub fn initWithKeymapPath(allocator: std.mem.Allocator, io_opt: ?std.Io, keymap_path_opt: ?[]const u8) !EditorState {
         const init_lang = LanguageId.typescript;
         const init_text = try allocator.dupe(u8, samples.sampleForLanguage(init_lang));
         errdefer allocator.free(init_text);
@@ -98,17 +113,64 @@ pub const EditorState = struct {
         init_sels[0] = SelectionRange.collapsed(0);
         errdefer allocator.free(init_sels);
 
+        var owned_path: ?[]u8 = null;
+        errdefer if (owned_path) |p| allocator.free(p);
+        var loaded_cfg = KeymapConfig.initDefault();
+        if (keymap_path_opt) |kp| {
+            owned_path = try allocator.dupe(u8, kp);
+            if (io_opt) |io| {
+                loaded_cfg = keymap_store.loadConfigFromPath(allocator, io, kp);
+            }
+        }
+
         var state = EditorState{
             .allocator = allocator,
             .language = init_lang,
             .analyzer = LanguageAnalyzer.init(allocator, init_lang),
             .text = init_text,
             .selections = init_sels,
-            .keymap_cfg = KeymapConfig.initDefault(),
+            .keymap_cfg = loaded_cfg,
+            .io = io_opt,
+            .keymap_path = owned_path,
         };
         state.setActionTitle("就绪");
         state.recomputeDerived();
         return state;
+    }
+
+    /// 将当前快捷键配置持久化写入仓库根目录 keymap.json（无持久化配置时跳过）
+    pub fn saveKeymap(self: *EditorState) void {
+        const io = self.io orelse return;
+        const path = self.keymap_path orelse return;
+        keymap_store.saveConfigToPath(self.allocator, io, path, &self.keymap_cfg) catch |err| {
+            std.log.err("Failed to save keymap to {s}: {any}", .{ path, err });
+        };
+    }
+
+    /// 更新单条命令的快捷键绑定并立即持久化
+    pub fn updateCommandBinding(self: *EditorState, id: CommandId, binding: ?KeyBinding) void {
+        self.keymap_cfg.set(id, binding);
+        self.saveKeymap();
+    }
+
+    /// 更新“跳转时同时选中”修饰键并立即持久化
+    pub fn setSelectionModifier(self: *EditorState, mod: ?model.KeyModifier) void {
+        self.keymap_cfg.selection_modifier = mod;
+        self.saveKeymap();
+    }
+
+    /// 清空全部快捷键并持久化
+    pub fn clearAllKeymaps(self: *EditorState) void {
+        self.recording_command = null;
+        self.keymap_cfg = KeymapConfig.initEmpty();
+        self.saveKeymap();
+    }
+
+    /// 恢复出厂默认快捷键并持久化
+    pub fn resetDefaultKeymaps(self: *EditorState) void {
+        self.recording_command = null;
+        self.keymap_cfg = KeymapConfig.initDefault();
+        self.saveKeymap();
     }
 
     /// 释放所有内部分配的缓冲、历史栈与 Tree-sitter 资源
@@ -121,6 +183,7 @@ pub const EditorState = struct {
         self.undo_stack.deinit(self.allocator);
         self.redo_stack.deinit(self.allocator);
 
+        if (self.keymap_path) |kp| self.allocator.free(kp);
         if (self.search_matches.len > 0) self.allocator.free(self.search_matches);
         if (self.line_bounds.len > 0) self.allocator.free(self.line_bounds);
         if (self.occurrence_ranges.len > 0) self.allocator.free(self.occurrence_ranges);
@@ -341,6 +404,7 @@ pub const EditorState = struct {
 
     /// 刷新搜索匹配项列表（可选是否跳至首个匹配）
     pub fn refreshSearchMatches(self: *EditorState, jump_to_first: bool) void {
+        if (self.keymap_path) |kp| self.allocator.free(kp);
         if (self.search_matches.len > 0) self.allocator.free(self.search_matches);
         self.search_matches = doc_ops.searchRanges(self.allocator, self.findQuery(), self.text) catch &.{};
         if (self.search_matches.len == 0) {
@@ -758,7 +822,7 @@ pub const EditorState = struct {
             if (input.code == .escape and input.modifiers.isEmpty()) {
                 self.recording_command = null;
             } else {
-                self.keymap_cfg.set(rec_cmd, .{ .code = input.code, .modifiers = input.modifiers });
+                self.updateCommandBinding(rec_cmd, .{ .code = input.code, .modifiers = input.modifiers });
                 self.recording_command = null;
             }
             return true;
@@ -848,4 +912,37 @@ test "editor state handles reversible stacks and language capability pruning" {
     const bound = state.keymap_cfg.get(.duplicate_line).?;
     try std.testing.expectEqual(model.KeyCode.k, bound.code);
     try std.testing.expect(bound.modifiers.ctrl and bound.modifiers.alt);
+}
+
+test "editor state persists custom and cleared keymaps to repo keymap.json path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const kp_path = try std.Io.Dir.path.join(gpa, &.{ dir_buf[0..dir_len], keymap_store.KEYMAP_FILE_NAME });
+    defer gpa.free(kp_path);
+
+    {
+        var state = try EditorState.initWithKeymapPath(gpa, io, kp_path);
+        defer state.deinit();
+
+        // 录制新快捷键后应自动写入 keymap.json
+        state.recording_command = .duplicate_line;
+        try std.testing.expect(try state.handleGlobalKeyDown(.{ .code = .k, .modifiers = .{ .ctrl = true, .meta = true } }));
+        state.updateCommandBinding(.delete_line, null);
+        state.setSelectionModifier(.alt);
+    }
+
+    // 重建新实例后应自动恢复持久化的快捷键配置
+    var reloaded = try EditorState.initWithKeymapPath(gpa, io, kp_path);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(@as(?model.KeyModifier, .alt), reloaded.keymap_cfg.selection_modifier);
+    try std.testing.expect(reloaded.keymap_cfg.get(.delete_line) == null);
+    const dup = reloaded.keymap_cfg.get(.duplicate_line).?;
+    try std.testing.expectEqual(model.KeyCode.k, dup.code);
+    try std.testing.expect(dup.modifiers.ctrl and dup.modifiers.meta);
 }
