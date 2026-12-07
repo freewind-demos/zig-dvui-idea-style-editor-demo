@@ -946,3 +946,28 @@ test "editor state persists custom and cleared keymaps to repo keymap.json path"
     try std.testing.expectEqual(model.KeyCode.k, dup.code);
     try std.testing.expect(dup.modifiers.ctrl and dup.modifiers.meta);
 }
+
+test "line cut pushes undo snapshot that restores text and multicursor" {
+    const gpa = std.testing.allocator;
+    var state = try EditorState.init(gpa);
+    defer state.deinit();
+
+    // 准备三行文本与两个折叠光标作为剪切前状态
+    const base_text = try gpa.dupe(u8, "one\ntwo\nthree");
+    const base_sels = try gpa.alloc(SelectionRange, 2);
+    base_sels[0] = SelectionRange.collapsed(1);
+    base_sels[1] = SelectionRange.collapsed(10);
+    try state.commitEdit(base_text, base_sels, false, 0);
+
+    // 无选区剪切：删掉两个光标所在的整行（第 1 行与第 3 行）
+    const cut = try doc_ops.deleteLines(gpa, state.text, state.selections);
+    try state.commitEdit(cut.text, cut.selections, false, 0);
+    try std.testing.expectEqualStrings("two", state.text);
+
+    // Cmd+Z 撤销后文本与多光标数量都应恢复
+    try state.undo();
+    try std.testing.expectEqualStrings("one\ntwo\nthree", state.text);
+    try std.testing.expectEqual(@as(usize, 2), state.selections.len);
+    try std.testing.expectEqual(@as(usize, 1), state.selections[0].active);
+    try std.testing.expectEqual(@as(usize, 10), state.selections[1].active);
+}

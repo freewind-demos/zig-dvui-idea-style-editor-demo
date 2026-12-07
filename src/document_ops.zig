@@ -729,6 +729,94 @@ pub fn deleteForward(
     return .{ .text = new_text, .selections = final_sels };
 }
 
+// MARK: - 剪贴板
+
+/// 计算 Cmd+C / Cmd+X 需要写入系统剪贴板的文本
+/// 有非空选区：按选区顺序用 \n 拼接各选区内容（折叠光标不产生多余空行）
+/// 无选区：按行号升序去重所有光标所在行，逐行写入「整行文本 + \n」；空文档写入空串
+pub fn extractClipboardText(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    selections: []const SelectionRange,
+) ![]u8 {
+    const norm = try normalizeSelections(allocator, selections, text.len, text);
+    defer allocator.free(norm);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    // 先判断是否存在非空选区，决定走选区级还是行级语义
+    var has_non_empty = false;
+    for (norm) |sel| {
+        const ord = sel.toOrdered(text.len);
+        if (ord.start != ord.end) {
+            has_non_empty = true;
+            break;
+        }
+    }
+
+    if (has_non_empty) {
+        var first = true;
+        for (norm) |sel| {
+            const ord = sel.toOrdered(text.len);
+            // 折叠光标没有内容可复制，直接跳过，避免拼出多余换行
+            if (ord.start == ord.end) continue;
+            if (!first) try out.append(allocator, '\n');
+            first = false;
+            try out.appendSlice(allocator, text[ord.start..ord.end]);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    // 空文档没有任何行内容可复制，直接返回空串
+    if (text.len == 0) return out.toOwnedSlice(allocator);
+
+    // 行级语义：同行的多个光标只复制一次，跨行按行号升序拼接
+    const bounds = try computeLineBounds(allocator, text);
+    defer allocator.free(bounds);
+    const target_lines = try uniqueSelectedLines(allocator, text, bounds, norm);
+    defer allocator.free(target_lines);
+
+    for (target_lines) |line| {
+        const b = bounds[line];
+        try out.appendSlice(allocator, text[b.start..b.end]);
+        try out.append(allocator, '\n');
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+/// 只删除非空选区的内容（Cmd+X 在有选区时调用）
+/// 折叠光标不删除任何字符，只随前面被删掉的字节整体左移，保持原列位置
+pub fn deleteSelectionContents(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    selections: []const SelectionRange,
+) !TextEditResult {
+    const norm = try normalizeSelections(allocator, selections, text.len, text);
+    defer allocator.free(norm);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var next_sels = try allocator.alloc(SelectionRange, norm.len);
+    errdefer allocator.free(next_sels);
+
+    var cursor: usize = 0;
+    for (norm, 0..) |sel, i| {
+        const ord = sel.toOrdered(text.len);
+        // 保留选区起点之前的文本；折叠光标时 start == end，等于什么都没删
+        try out.appendSlice(allocator, text[cursor..ord.start]);
+        next_sels[i] = SelectionRange.collapsed(out.items.len);
+        cursor = ord.end;
+    }
+    try out.appendSlice(allocator, text[cursor..]);
+
+    const new_text = try out.toOwnedSlice(allocator);
+    const final_sels = try normalizeSelections(allocator, next_sels, new_text.len, new_text);
+    allocator.free(next_sels);
+    return .{ .text = new_text, .selections = final_sels };
+}
+
 /// 普通回车换行（自动继承当前行前导缩进）
 pub fn insertNewline(
     allocator: std.mem.Allocator,
@@ -1884,4 +1972,94 @@ test "bracket lookup skips non code ranges" {
     const ret_pos = std.mem.indexOf(u8, src, "return").?;
     const brace_pos = std.mem.indexOfScalar(u8, src, '{').?;
     try std.testing.expectEqual(@as(?usize, brace_pos), findEnclosingOpenBracket(ret_pos, src, &non_code));
+}
+
+test "clipboard extraction copies whole lines when every caret is collapsed" {
+    const gpa = std.testing.allocator;
+
+    // 单光标：整行文本 + 末尾换行
+    const single = try extractClipboardText(gpa, "  alpha\n  beta", &[_]SelectionRange{SelectionRange.collapsed(4)});
+    defer gpa.free(single);
+    try std.testing.expectEqualStrings("  alpha\n", single);
+
+    // 多光标同行只复制一次，跨行按行号升序拼接
+    const multi = try extractClipboardText(gpa, "aa\nbb\ncc", &[_]SelectionRange{
+        SelectionRange.collapsed(7),
+        SelectionRange.collapsed(1),
+        SelectionRange.collapsed(2),
+    });
+    defer gpa.free(multi);
+    try std.testing.expectEqualStrings("aa\ncc\n", multi);
+
+    // 空文档没有任何行内容，复制结果为空串
+    const empty = try extractClipboardText(gpa, "", &[_]SelectionRange{SelectionRange.collapsed(0)});
+    defer gpa.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+
+    // 末行是空行时同样写入「空行 + 换行」
+    const blank_line = try extractClipboardText(gpa, "aa\n", &[_]SelectionRange{SelectionRange.collapsed(3)});
+    defer gpa.free(blank_line);
+    try std.testing.expectEqualStrings("\n", blank_line);
+}
+
+test "clipboard extraction joins non empty selections and skips collapsed carets" {
+    const gpa = std.testing.allocator;
+    const src = "one two three";
+
+    // 选区 0..3 = "one"、折叠光标位于 4、"three" = 8..13，折叠光标不产生空行
+    const payload = try extractClipboardText(gpa, src, &[_]SelectionRange{
+        .{ .anchor = 0, .active = 3 },
+        SelectionRange.collapsed(4),
+        .{ .anchor = 8, .active = 13 },
+    });
+    defer gpa.free(payload);
+    try std.testing.expectEqualStrings("one\nthree", payload);
+}
+
+test "cut removes only non empty selections and keeps collapsed carets" {
+    const gpa = std.testing.allocator;
+
+    const res = try deleteSelectionContents(gpa, "abc def", &[_]SelectionRange{
+        .{ .anchor = 0, .active = 3 },
+        SelectionRange.collapsed(6),
+    });
+    defer {
+        gpa.free(res.text);
+        gpa.free(res.selections);
+    }
+    // 只删掉 "abc"，折叠光标原来在 6，删除后整体左移 3 个字节
+    try std.testing.expectEqualStrings(" def", res.text);
+    try std.testing.expectEqual(@as(usize, 2), res.selections.len);
+    try std.testing.expectEqual(@as(usize, 0), res.selections[0].active);
+    try std.testing.expectEqual(@as(usize, 3), res.selections[1].active);
+}
+
+test "deleteLines removes every line when multicursors cover the whole document" {
+    const gpa = std.testing.allocator;
+
+    // 三个光标分别落在三行上，一次删完全部行
+    const all = try deleteLines(gpa, "a\nb\nc", &[_]SelectionRange{
+        SelectionRange.collapsed(0),
+        SelectionRange.collapsed(2),
+        SelectionRange.collapsed(4),
+    });
+    defer {
+        gpa.free(all.text);
+        gpa.free(all.selections);
+    }
+    try std.testing.expectEqualStrings("", all.text);
+    try std.testing.expectEqual(@as(usize, 1), all.selections.len);
+    try std.testing.expectEqual(@as(usize, 0), all.selections[0].active);
+
+    // 文档以换行结尾时末行为空行，一起删除同样不能崩溃
+    const trailing = try deleteLines(gpa, "a\nb\n", &[_]SelectionRange{
+        SelectionRange.collapsed(0),
+        SelectionRange.collapsed(2),
+        SelectionRange.collapsed(4),
+    });
+    defer {
+        gpa.free(trailing.text);
+        gpa.free(trailing.selections);
+    }
+    try std.testing.expectEqualStrings("", trailing.text);
 }

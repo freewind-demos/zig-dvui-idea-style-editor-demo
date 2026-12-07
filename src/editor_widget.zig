@@ -324,33 +324,21 @@ pub fn dvuiModToSet(mod: dvui.enums.Mod) model.ModifierSet {
     };
 }
 
-/// 提取多选区文本拼接为系统剪贴板文本（若全为折叠光标则返回所在行内容）
-fn copySelectionsToClipboard(allocator: std.mem.Allocator, state: *const EditorState) void {
-    var has_non_empty = false;
+/// 把 Copy / Cut 的目标文本写入系统剪贴板
+/// 文本演算全部下沉到 doc_ops.extractClipboardText，保证无选区时按行去重、空文档写入空串
+fn writeClipboardText(allocator: std.mem.Allocator, state: *const EditorState) void {
+    const payload = doc_ops.extractClipboardText(allocator, state.text, state.selections) catch return;
+    defer allocator.free(payload);
+    // SDL3 后端会复制该缓冲区内容，写入后可立即释放
+    dvui.clipboardTextSet(payload);
+}
+
+/// 判断当前是否存在非空选区（决定 Cut 走选区级删除还是整行删除）
+fn hasNonEmptySelection(state: *const EditorState) bool {
     for (state.selections) |sel| {
-        if (!sel.isCollapsed()) {
-            has_non_empty = true;
-            break;
-        }
+        if (!sel.isCollapsed()) return true;
     }
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(allocator);
-
-    if (has_non_empty) {
-        for (state.selections, 0..) |sel, idx| {
-            const ord = sel.toOrdered(state.text.len);
-            if (idx > 0) buf.append(allocator, '\n') catch return;
-            buf.appendSlice(allocator, state.text[ord.start..ord.end]) catch return;
-        }
-    } else if (state.line_bounds.len > 0) {
-        const lc = doc_ops.lineAndColumn(state.text, state.primarySelection().active);
-        const b = state.line_bounds[lc.line];
-        buf.appendSlice(allocator, state.text[b.start..b.end]) catch return;
-        buf.append(allocator, '\n') catch return;
-    }
-
-    dvui.clipboardTextSet(buf.items);
+    return false;
 }
 
 /// 渲染并驱动多光标 IDEA 风格代码编辑器主画布
@@ -608,29 +596,24 @@ pub fn renderEditorSurface(
                     state.applySelections(s, .none);
                     continue;
                 }
-                // 复制 Cmd+C
+                // 复制 Cmd+C（无选区时按光标所在行整行复制）
                 if (has_cmd_or_ctrl and !ke.mod.alt() and !ke.mod.shift() and ke.code == .c) {
                     e.handle(@src(), canvas.data());
-                    copySelectionsToClipboard(state.allocator, state);
+                    writeClipboardText(state.allocator, state);
+                    state.setActionTitle(if (hasNonEmptySelection(state)) "复制" else "复制行");
                     continue;
                 }
-                // 剪切 Cmd+X
+                // 剪切 Cmd+X（无选区时整行剪切，有选区时只删选区内容）
                 if (has_cmd_or_ctrl and !ke.mod.alt() and !ke.mod.shift() and ke.code == .x) {
                     e.handle(@src(), canvas.data());
-                    copySelectionsToClipboard(state.allocator, state);
-                    var has_sel = false;
-                    for (state.selections) |sel| {
-                        if (!sel.isCollapsed()) {
-                            has_sel = true;
-                            break;
-                        }
-                    }
-                    const res = if (has_sel)
-                        try doc_ops.deleteBackward(state.allocator, state.text, state.selections, false)
+                    writeClipboardText(state.allocator, state);
+                    const had_selection = hasNonEmptySelection(state);
+                    const res = if (had_selection)
+                        try doc_ops.deleteSelectionContents(state.allocator, state.text, state.selections)
                     else
                         try doc_ops.deleteLines(state.allocator, state.text, state.selections);
                     try state.commitEdit(res.text, res.selections, false, now_ms);
-                    state.setActionTitle("剪切");
+                    state.setActionTitle(if (had_selection) "剪切" else "剪切行");
                     continue;
                 }
                 // 粘贴 Cmd+V
